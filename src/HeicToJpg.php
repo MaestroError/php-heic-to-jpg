@@ -153,27 +153,28 @@ class HeicToJpg {
      * Runs heicToJpg CLI tool to convert file
      */
     protected function processImage(string $source): void {
-        $source = htmlspecialchars($source);
-        $newFileName = $source . "-" . uniqid(rand(), true);
-        $exeName = $this->exeName;
-        $command = __DIR__.'/../bin/'.$exeName.' "'.$source.'" "'.$newFileName.'" 2>&1';
-        exec($command, $output);
-        foreach ($output as $line) {
-            $parsed = $this->getStringBetween($line, '--', '--');
-            if (!empty($parsed)) {
-                $this->jpg = $parsed;
-                break;
-            }
+        if (strpos($source, "\0") !== false || realpath($source) === false || !is_file($source)) {
+            throw new \RuntimeException('HEIC source must be an existing regular file');
         }
-        if (empty($this->jpg)) {
-            $error = \is_array($output) ? implode("\\n", $output) : $output;
-            // Try to convert with libheif
-            if (!$this->tryToConvertWithLibheif($source, $newFileName)) {
-                if(file_exists($newFileName)){
-                    unlink($newFileName);
-                }
-                throw new \RuntimeException("Couldn't convert HEIC to JPG: '" . $error . "' | Bin used: '" . $this->exeName . "' HEIC: '" . $source . "' Full Command: '" . $command . "'" . " Output from heif-converter-image exe: " . $this->libheifOutput);
-            }
+
+        $newFileName = $source . "-" . uniqid(rand(), true);
+        $command = [__DIR__.'/../bin/'.$this->exeName, $source, $newFileName];
+        $output = $this->runConverter($command);
+        if (is_file($newFileName) && strpos($output, 'JPG: --' . $newFileName . '--') !== false) {
+            $this->jpg = $newFileName;
+            return;
+        }
+
+        if (is_file($newFileName)) {
+            unlink($newFileName);
+        }
+
+        $this->libheifOutput = "";
+        if (!$this->tryToConvertWithLibheif($source, $newFileName)) {
+            throw new \RuntimeException("Couldn't convert HEIC to JPG: '" . trim($output)
+                . "' | Bin used: '" . $this->exeName . "' HEIC: '" . $source
+                . "' Command arguments: '" . json_encode($command)
+                . "' Output from heif-converter-image exe: " . trim($this->libheifOutput));
         }
     }
 
@@ -182,22 +183,47 @@ class HeicToJpg {
         if (empty($this->libheifConverterLocation)) {
             $this->libheifConverterLocation = dirname(__DIR__, 2) . '/heif-converter/bin/heif-converter-' . $this->os;
         }
-        // If libheif converter is available, try to convert
-        if (file_exists($this->libheifConverterLocation)) {
-            $newFile = $newFile . ".jpg";
-            $command = $this->libheifConverterLocation . ' heic "' . $source . '" "' . $newFile . '"';
-            exec($command, $output);
-            if (file_exists($newFile)) {
-                $this->jpg = $newFile;
-                return true;
-            } else {
-                foreach ($output as $line) {
-                    $this->libheifOutput .= $line;
-                }
-                return false;
-            }
+        // Resolve relative executable paths before proc_open can search PATH.
+        $converter = realpath($this->libheifConverterLocation);
+        if ($converter === false || !is_file($converter)) {
+            return false;
         }
-        return false;
+
+        $newFile = $newFile . ".jpg";
+        $this->libheifOutput = $this->runConverter([$converter, 'heic', $source, $newFile]);
+        if (!is_file($newFile)) {
+            return false;
+        }
+
+        $this->jpg = $newFile;
+        return true;
+    }
+
+    /**
+     * Pass paths directly to the executable, without shell interpretation.
+     */
+    private function runConverter(array $command): string {
+        $process = @proc_open($command, [
+            0 => ['pipe', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['redirect', 1],
+        ], $pipes, null, null, ['bypass_shell' => true]);
+
+        if (!is_resource($process)) {
+            return 'Could not start HEIC converter';
+        }
+
+        fclose($pipes[0]);
+        try {
+            $output = stream_get_contents($pipes[1]);
+        } finally {
+            fclose($pipes[1]);
+            // The bundled Go converter exits with 1 even after success.
+            // Retain the existing output-based success detection.
+            proc_close($process);
+        }
+
+        return $output === false ? '' : $output;
     }
 
     /**
@@ -205,18 +231,6 @@ class HeicToJpg {
      */
     protected function extractBinary(): void {
         $this->binary = file_get_contents($this->jpg) ?: '';
-    }
-
-    /**
-     * Returns string between $start and $end
-     */
-    private function getStringBetween(string $string, string $start, string $end): string {
-        $string = ' ' . $string;
-        $ini = strpos($string, $start);
-        if ($ini == 0) return '';
-        $ini += strlen($start);
-        $len = strpos($string, $end, $ini) - $ini;
-        return substr($string, $ini, $len);
     }
 
     /**
