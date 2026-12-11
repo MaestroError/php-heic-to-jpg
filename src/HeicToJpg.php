@@ -157,24 +157,40 @@ class HeicToJpg {
             throw new \RuntimeException('HEIC source must be an existing regular file');
         }
 
-        $newFileName = $source . "-" . uniqid(rand(), true);
-        $command = [__DIR__.'/../bin/'.$this->exeName, $source, $newFileName];
-        $output = $this->runConverter($command);
-        if (is_file($newFileName) && strpos($output, 'JPG: --' . $newFileName . '--') !== false) {
-            $this->jpg = $newFileName;
-            return;
+        // On Windows the converter is started through cmd.exe (see runConverter()). A path that
+        // cmd.exe could interpret is never put on the command line: the file is copied to a
+        // temporary file with a generated name first.
+        $workSource = $source;
+        $temporarySource = null;
+        if (self::isWindows() && !self::isSafeWindowsArgument($source)) {
+            $temporarySource = self::createTemporaryCopy($source);
+            $workSource = $temporarySource;
         }
 
-        if (is_file($newFileName)) {
-            unlink($newFileName);
-        }
+        try {
+            $newFileName = $workSource . "-" . uniqid(rand(), true);
+            $command = [__DIR__.'/../bin/'.$this->exeName, $workSource, $newFileName];
+            $output = $this->runConverter($command);
+            if (is_file($newFileName) && strpos($output, 'JPG: --' . $newFileName . '--') !== false) {
+                $this->jpg = $newFileName;
+                return;
+            }
 
-        $this->libheifOutput = "";
-        if (!$this->tryToConvertWithLibheif($source, $newFileName)) {
-            throw new \RuntimeException("Couldn't convert HEIC to JPG: '" . trim($output)
-                . "' | Bin used: '" . $this->exeName . "' HEIC: '" . $source
-                . "' Command arguments: '" . json_encode($command)
-                . "' Output from heif-converter-image exe: " . trim($this->libheifOutput));
+            if (is_file($newFileName)) {
+                unlink($newFileName);
+            }
+
+            $this->libheifOutput = "";
+            if (!$this->tryToConvertWithLibheif($workSource, $newFileName)) {
+                throw new \RuntimeException("Couldn't convert HEIC to JPG: '" . trim($output)
+                    . "' | Bin used: '" . $this->exeName . "' HEIC: '" . $source
+                    . "' Command arguments: '" . json_encode($command)
+                    . "' Output from heif-converter-image exe: " . trim($this->libheifOutput));
+            }
+        } finally {
+            if ($temporarySource !== null && is_file($temporarySource)) {
+                unlink($temporarySource);
+            }
         }
     }
 
@@ -200,9 +216,37 @@ class HeicToJpg {
     }
 
     /**
-     * Pass paths directly to the executable, without shell interpretation.
+     * Runs the converter and returns its combined stdout/stderr.
+     *
+     * On Linux/macOS the arguments are passed directly to the executable with proc_open(),
+     * without shell interpretation.
+     *
+     * On Windows proc_open() cannot be used: it starts the child with CreateProcessW(), which
+     * under IIS FastCGI with fastcgi.impersonate=1 creates a process that cannot access its own
+     * token (the bundled Go binary crashes with 0xC0000005, other setups fail to start it at
+     * all). exec()/popen() use CreateProcessAsUserW() with the impersonation token and work, but
+     * go through "cmd.exe /s /c". Therefore every argument is checked to survive
+     * escapeshellarg() unchanged (no '"', '%', '!' and no control characters) and is passed as a
+     * double-quoted string, where cmd.exe metacharacters such as & | < > ^ are literal.
      */
     private function runConverter(array $command): string {
+        if (self::isWindows()) {
+            $commandLine = self::buildWindowsCommandLine($command);
+            if ($commandLine === null) {
+                return 'Could not start HEIC converter: path contains characters unsafe for cmd.exe';
+            }
+
+            $outputLines = [];
+            $resultCode = 0;
+            $result = @exec($commandLine . ' 2>&1', $outputLines, $resultCode);
+            if ($result === false) {
+                return 'Could not start HEIC converter' . self::lastErrorSuffix();
+            }
+
+            return implode("\n", $outputLines);
+        }
+
+        error_clear_last();
         $process = @proc_open($command, [
             0 => ['pipe', 'r'],
             1 => ['pipe', 'w'],
@@ -210,7 +254,7 @@ class HeicToJpg {
         ], $pipes, null, null, ['bypass_shell' => true]);
 
         if (!is_resource($process)) {
-            return 'Could not start HEIC converter';
+            return 'Could not start HEIC converter' . self::lastErrorSuffix();
         }
 
         fclose($pipes[0]);
@@ -224,6 +268,62 @@ class HeicToJpg {
         }
 
         return $output === false ? '' : $output;
+    }
+
+    /**
+     * Builds a cmd.exe command line from arguments, or returns null when an argument
+     * cannot be passed safely (it would be altered by escapeshellarg() on Windows).
+     *
+     * @param string[] $arguments
+     */
+    public static function buildWindowsCommandLine(array $arguments): ?string {
+        $quoted = [];
+        foreach ($arguments as $argument) {
+            if (!self::isSafeWindowsArgument($argument)) {
+                return null;
+            }
+            $quoted[] = '"' . $argument . '"';
+        }
+
+        return implode(' ', $quoted);
+    }
+
+    /**
+     * True when the argument can be placed inside double quotes on a cmd.exe command line
+     * without any character being interpreted: no quote, no %/! expansion, no control
+     * characters (a line break ends the command) and no trailing backslash (it would escape
+     * the closing quote for the program's argument parser).
+     */
+    public static function isSafeWindowsArgument(string $argument): bool {
+        return $argument !== ''
+            && strpbrk($argument, "\"%!") === false
+            && preg_match('/[\x00-\x1F\x7F]/', $argument) === 0
+            && substr($argument, -1) !== '\\';
+    }
+
+    /**
+     * Copies the source to a temporary file with a generated, cmd.exe-safe name.
+     */
+    private static function createTemporaryCopy(string $source): string {
+        $directory = rtrim(sys_get_temp_dir(), '\\/');
+        $temporary = $directory . DIRECTORY_SEPARATOR . 'heic-' . bin2hex(random_bytes(16)) . '.heic';
+        if (!self::isSafeWindowsArgument($temporary)) {
+            throw new \RuntimeException('HEIC source path contains characters that cannot be passed to the converter and the temporary directory is not usable either');
+        }
+        if (!@copy($source, $temporary)) {
+            throw new \RuntimeException('Could not create a temporary copy of the HEIC source' . self::lastErrorSuffix());
+        }
+
+        return $temporary;
+    }
+
+    private static function lastErrorSuffix(): string {
+        $error = error_get_last();
+        return $error !== null ? ': ' . $error['message'] : '';
+    }
+
+    private static function isWindows(): bool {
+        return DIRECTORY_SEPARATOR === '\\';
     }
 
     /**
